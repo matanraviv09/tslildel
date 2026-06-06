@@ -4,3 +4,7 @@ __pycache__/
 *.pyc
 temp/
 .DS_Store
+.env
+.pytest_cache/
+public/songs/
+
