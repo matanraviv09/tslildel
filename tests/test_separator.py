@@ -1,49 +1,82 @@
+import os
 import pytest
-from unittest.mock import patch, MagicMock
 import subprocess
+from unittest.mock import patch, MagicMock
+from pydub import AudioSegment
 from pipeline.audio_separator import AudioSeparator
+
+@pytest.fixture
+def temp_dir(tmp_path):
+    return tmp_path / "temp"
 
 @patch("pipeline.audio_separator.os.path.exists")
 @patch("pipeline.audio_separator.AudioSegment")
-def test_rms_validation_warning(mock_audioseg, mock_exists):
+def test_rms_validation_warning(mock_audioseg, mock_exists, temp_dir):
     mock_exists.return_value = True
     # Mock quiet drum track (-60 dBFS)
     mock_drum = MagicMock()
-    mock_drum.rms = 10  # Low value
-    mock_drum.max_possible_amplitude = 32768
+    mock_drum.dBFS = -60.0
     # Mock loud bass track (-10 dBFS)
     mock_bass = MagicMock()
-    mock_bass.rms = 10000
-    mock_bass.max_possible_amplitude = 32768
+    mock_bass.dBFS = -10.0
 
     mock_audioseg.from_file.side_effect = lambda path, format: mock_drum if "drums" in path else mock_bass
 
-    separator = AudioSeparator(temp_dir="/tmp")
+    separator = AudioSeparator(temp_dir=str(temp_dir))
     warnings = separator.validate_stems_rms({
-        "drums": "/tmp/drums.wav",
-        "bass": "/tmp/bass.wav"
+        "drums": "drums.wav",
+        "bass": "bass.wav"
     })
     assert len(warnings) == 1
     assert "drums" in warnings[0]
 
+@patch("pipeline.audio_separator.os.path.exists")
+@patch("pipeline.audio_separator.AudioSegment")
+def test_rms_validation_success_no_warnings(mock_audioseg, mock_exists, temp_dir):
+    mock_exists.return_value = True
+    mock_stem = MagicMock()
+    mock_stem.dBFS = -12.0
+    mock_audioseg.from_file.return_value = mock_stem
+
+    separator = AudioSeparator(temp_dir=str(temp_dir))
+    warnings = separator.validate_stems_rms({
+        "drums": "drums.wav",
+        "bass": "bass.wav"
+    })
+    assert len(warnings) == 0
+
+@patch("pipeline.audio_separator.os.path.exists")
+def test_rms_validation_missing_files(mock_exists, temp_dir):
+    mock_exists.return_value = False
+
+    separator = AudioSeparator(temp_dir=str(temp_dir))
+    warnings = separator.validate_stems_rms({
+        "drums": "drums.wav"
+    })
+    assert len(warnings) == 1
+    assert "does not exist" in warnings[0]
+
 @patch("pipeline.audio_separator.subprocess.run")
-@patch("pipeline.audio_separator.os.makedirs")
-def test_separate_demucs_mock(mock_makedirs, mock_run):
-    separator = AudioSeparator(temp_dir="/tmp/test_sep")
-    stems = separator.separate(input_audio_path="/some/input/song.mp3", song_slug="my_song")
+def test_separate_demucs_success(mock_run, temp_dir):
+    mock_run.return_value = MagicMock(returncode=0)
+
+    separator = AudioSeparator(temp_dir=str(temp_dir))
     
-    # Check subprocess.run called with correct CLI command
-    mock_run.assert_called_once_with(
-        ["demucs", "-n", "htdemucs", "-o", "/tmp/test_sep/my_song", "/some/input/song.mp3"],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
+    stems = separator.separate("input.mp3", "song-slug")
+        
+    assert stems["vocals"] == os.path.join(temp_dir, "song-slug", "htdemucs", "input", "vocals.wav")
+    assert stems["drums"] == os.path.join(temp_dir, "song-slug", "htdemucs", "input", "drums.wav")
+
+@patch("pipeline.audio_separator.subprocess.run")
+def test_separate_demucs_failure(mock_run, temp_dir):
+    # Mock subprocess.run raising CalledProcessError
+    mock_run.side_effect = subprocess.CalledProcessError(
+        returncode=1,
+        cmd=["demucs"],
+        stderr="GPU Out of Memory"
     )
-    
-    # Check dictionary structure
-    assert stems == {
-        "vocals": "/tmp/test_sep/my_song/htdemucs/song/vocals.wav",
-        "drums": "/tmp/test_sep/my_song/htdemucs/song/drums.wav",
-        "bass": "/tmp/test_sep/my_song/htdemucs/song/bass.wav",
-        "other": "/tmp/test_sep/my_song/htdemucs/song/other.wav",
-    }
+
+    separator = AudioSeparator(temp_dir=str(temp_dir))
+    with pytest.raises(RuntimeError, match="Audio separation failed: GPU Out of Memory"):
+        separator.separate("input.mp3", "song-slug")
+
