@@ -1,7 +1,7 @@
-import re
 import os
 import logging
 from typing import Dict, Any
+from urllib.parse import urlparse
 import yt_dlp
 
 # Set up logger for the downloader component
@@ -16,11 +16,36 @@ class SoundCloudDownloader:
         """
         Validates whether the provided URL is a valid SoundCloud track URL.
         
-        We match the structure of standard soundcloud track URLs, which contains
-        the domain followed by the artist profile name and the track slug.
+        A valid track URL has the host soundcloud.com (or m.soundcloud.com/www.soundcloud.com)
+        and contains exactly two path segments (artist and track slug), excluding reserved pages.
         """
-        pattern = r"^https?://(www\.)?soundcloud\.com/[\w\-]+/[\w\-]+"
-        return bool(re.match(pattern, url))
+        try:
+            parsed = urlparse(url)
+            netloc = parsed.netloc.lower()
+            if netloc not in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"):
+                return False
+            
+            # Clean and split the path segments
+            path = parsed.path.strip("/")
+            if not path:
+                return False
+                
+            segments = path.split("/")
+            if len(segments) != 2:
+                return False
+                
+            # Exclude reserved SoundCloud pages
+            reserved = {
+                "tags", "discover", "sets", "playlists", "charts", "pages", "jobs", 
+                "press", "terms", "privacy", "cookies", "imprint", "news", 
+                "community", "creators", "upload", "pro", "help", "search"
+            }
+            if segments[0].lower() in reserved or segments[1].lower() in reserved:
+                return False
+                
+            return True
+        except Exception:
+            return False
 
     def extract_metadata(self, url: str) -> Dict[str, str]:
         """
@@ -29,7 +54,7 @@ class SoundCloudDownloader:
         Raises ValueError if URL is invalid or if extraction fails.
         """
         if not self.is_valid_url(url):
-            logger.error(f"Attempted to extract metadata from invalid URL: {url}")
+            logger.error("Attempted to extract metadata from invalid URL: %s", url)
             raise ValueError("Invalid SoundCloud URL")
         
         ydl_opts = {
@@ -48,7 +73,7 @@ class SoundCloudDownloader:
                     "artist": info.get("uploader", "Unknown Artist")
                 }
         except Exception as e:
-            logger.error(f"Failed to extract metadata for {url}: {e}")
+            logger.error("Failed to extract metadata for URL %s: %s", url, str(e))
             raise ValueError(f"Metadata extraction failed: {e}") from e
 
     def download(self, url: str, output_path: str) -> str:
@@ -60,7 +85,7 @@ class SoundCloudDownloader:
         Raises ValueError if URL is invalid, or RuntimeError if download fails.
         """
         if not self.is_valid_url(url):
-            logger.error(f"Attempted to download from invalid URL: {url}")
+            logger.error("Attempted to download from invalid URL: %s", url)
             raise ValueError("Invalid SoundCloud URL")
         
         # Ensure the destination directory exists
@@ -68,11 +93,14 @@ class SoundCloudDownloader:
         if dir_name:
             os.makedirs(dir_name, exist_ok=True)
             
-        # We specify the output template. yt_dlp appends the extension automatically,
-        # so we strip any existing .mp3 extension from the template name.
+        # We split the path to avoid global replacement of .mp3 in folder names.
+        # yt_dlp's FFmpegExtractAudio postprocessor will output the final file as .mp3.
+        base_path, _ = os.path.splitext(output_path)
+        final_mp3_path = base_path + ".mp3"
+        
         ydl_opts = {
             "format": "bestaudio/best",
-            "outtmpl": output_path.replace(".mp3", "") + ".%(ext)s",
+            "outtmpl": base_path + ".%(ext)s",
             "quiet": True,
             "postprocessors": [{
                 "key": "FFmpegExtractAudio",
@@ -83,7 +111,8 @@ class SoundCloudDownloader:
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.extract_info(url, download=True)
-                return output_path
+                return final_mp3_path
         except Exception as e:
-            logger.error(f"Failed to download track from {url} to {output_path}: {e}")
+            logger.error("Failed to download track from URL %s to %s: %s", url, output_path, str(e))
             raise RuntimeError(f"Download failed: {e}") from e
+
